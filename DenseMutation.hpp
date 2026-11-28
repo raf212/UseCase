@@ -4,6 +4,7 @@
 #include <iostream>
 #include <latch>
 #include <source_location>
+#include <string_view>
 #include <thread>
 
 namespace DenseMutationKit
@@ -22,15 +23,25 @@ namespace DenseMutationKit
 
     void Check(bool condition, std::source_location where = std::source_location::current())
     {
-        if (!condition) throw std::runtime_error("Dense mutation check failed at line " + std::to_string(where.line()));
+        if (!condition) throw std::runtime_error(std::string("Dense mutation check failed: ") +
+            where.function_name() + " at " + where.file_name() + ":" + std::to_string(where.line()));
     }
 
     template<class Error = std::invalid_argument, class Work>
-    void Reject(Work work)
+    void Reject(Work work, std::source_location where = std::source_location::current())
     {
         try { work(); }
         catch (const Error&) { return; }
-        throw std::runtime_error("Expected Dense operation to reject.");
+        throw std::runtime_error(std::string("Expected Dense operation to reject: ") +
+            where.function_name() + " at " + where.file_name() + ":" + std::to_string(where.line()));
+    }
+
+    // Flush every progress line so it is visible before the test finishes.
+    template<class... Values>
+    void Report(const Values&... values)
+    {
+        std::cout << "    ";
+        (std::cout << ... << values) << std::endl;
     }
 
     Schema::RegionSchemaRecord Region(Column column, uint32_t elements, uint32_t owner)
@@ -290,6 +301,7 @@ namespace DenseMutationKit
                 {{0, true, {1}, {{slot, W, 0, 0, 0, 1, 1, 1}}, {{slot, bias, 0, 0, 0, 1, 1, 1}}}}});
         }
         dense::DenseMutationEngine engine(fabric, 1, std::move(config));
+        Report("Backend: ", engine.UseGPU() ? "GPU" : "CPU");
         Check(engine.Prepare({engine.Model()->StructureRevision, 3, 4, {{2, 0, 1}}}) == Status::Prepared);
         for (unsigned pass = 0; pass < 2; ++pass)
         {
@@ -317,6 +329,9 @@ namespace DenseMutationKit
         float value;
         std::memcpy(&value, second->Bytes.data(), sizeof(value));
         Check(value == 8);
+        Report("Bias width: 1 -> ", grown.Shape[0], "; bindings: ", grown.Bindings.size(),
+            "; reserve bias: ", value);
+        Report("64-bit revision: ", model.StructureRevision, " -> ", snapshot->StructureRevision);
     }
 
     void Run()
@@ -329,6 +344,7 @@ namespace DenseMutationKit
         dense::DenseMutationImage image;
         {
             dense::DenseMutationEngine engine(fixture.Fabric, 1, fixture.Config);
+            Report("Backend: ", engine.UseGPU() ? "GPU" : "CPU", "; initial revision: ", engine.Model()->StructureRevision);
             Reject([&] { dense::DenseMutationEngine duplicate(fixture.Fabric, 1, fixture.Config); });
             Check(!fixture.APCs[4].Retire());
             Check(!fixture.Fabric->PinNumericRegion<float>(0, W, 0,
@@ -336,6 +352,7 @@ namespace DenseMutationKit
             Check(!fixture.Fabric->DetachFabric().Slab_);
             Check(!fixture.Fabric->FlushNumericalBacking());
             Check(bool(fixture.Fabric->ExecutionGate().TryEpoch()));
+            Report("APC generation, exclusive ownership and storage protections verified.");
             auto old = engine.Model();
             const auto rev = old->StructureRevision;
             Check(engine.Prepare({rev, 2, 4, {{12, 1, 1}}}) == Status::Invalid);
@@ -346,6 +363,7 @@ namespace DenseMutationKit
             Check(engine.Prepare({rev, 3, 4, {{12, 1, 1}}}) == Status::Busy);
             Check(engine.Cancel());
             Check(engine.Advance() == Status::Idle);
+            Report("Invalid edits, early publication, pending-plan rejection and cancellation verified.");
             Check(engine.Prepare({rev, 3, 5, {{12, 1, 1}}}) == Status::Prepared);
             float before = 0;
             const auto* address = Pass(engine, false, &before);
@@ -363,11 +381,20 @@ namespace DenseMutationKit
             auto saved = engine.Capture();
             Check(saved.ParameterEpoch == 1 && saved.LastPass == 3);
             Check(Weights(saved, visible, 1) == std::vector<float>({7, 8, 10, 11, 5, 60}));
+            Report("Block 12: layer 0 -> layer 1; revision: ", rev, " -> ", visible.StructureRevision);
+            Report("Weight shapes: [", old->DenseIR.Tensors[0].Shape[0], ", ", old->DenseIR.Tensors[0].Shape[1],
+                "] -> [", visible.DenseIR.Tensors[0].Shape[0], ", ", visible.DenseIR.Tensors[0].Shape[1], "] (layer 0)");
+            Report("Weight shapes: [", old->DenseIR.Tensors[1].Shape[0], ", ", old->DenseIR.Tensors[1].Shape[1],
+                "] -> [", visible.DenseIR.Tensors[1].Shape[0], ", ", visible.DenseIR.Tensors[1].Shape[1], "] (layer 1)");
+            Report("Reference row evaluation: ", before, " -> ", after, " (expected 50 -> 23)");
+            Report("APC address unchanged; updated weight 60 retained; pass: ", saved.LastPass,
+                "; parameter epoch: ", saved.ParameterEpoch);
             Check(engine.Prepare({rev + 1, 6, 8, {{14, 0, 1}, {12, 0, 2}}}) == Status::Capacity);
             Mutate(engine, {{12, dense::INACTIVE_LAYER, 0}, {14, 0, 0}});
             Check(Weights(engine.Capture(), *engine.Model(), 1) == std::vector<float>({90, 7, 8, 120, 10, 11}));
             Mutate(engine, {{14, dense::INACTIVE_LAYER, 0}, {12, 0, 1}});
             Check(Weights(engine.Capture(), *engine.Model(), 0) == std::vector<float>({1, 2, 3, 4, 5, 60}));
+            Report("Capacity rejection, deactivation/reactivation and weight preservation verified.");
 
             if (!engine.UseGPU())
             {
@@ -405,12 +432,14 @@ namespace DenseMutationKit
                 finish.count_down();
                 worker.join();
                 Check(blocked == Submitted::Busy);
+                Report("Concurrent CPU reader retained its revision; conflicting writer rejected.");
             }
+            else Report("CPU concurrency scenario: not applicable to GPU execution.");
             image = engine.Finalize();
             Check(!engine.Model());
             Check(!engine.Cancel());
             Reject<std::logic_error>([&] { (void)engine.Capture(); });
-            std::cout << (engine.UseGPU() ? "GPU" : "CPU") << " dense mutation passed\n";
+            Report("Session finalized at revision ", image.StructureRevision, "; validating restoration.");
         }
         const auto inspect = [&] { return sn::ModelRuntime(fixture.Fabric.get()).InspectDenseModel(1); };
         Reject<std::runtime_error>(inspect);
@@ -435,6 +464,7 @@ namespace DenseMutationKit
               roundtrip.LastPass == image.LastPass && roundtrip.ParameterEpoch == image.ParameterEpoch &&
               roundtrip.Regions.size() == image.Regions.size());
         for (size_t i = 0; i < image.Regions.size(); ++i) Check(roundtrip.Regions[i].Bytes == image.Regions[i].Bytes);
+        Report("Invalid images rejected; restored ", roundtrip.Regions.size(), " numerical regions byte-for-byte.");
     }
 
     void RunLimits()
@@ -459,11 +489,15 @@ namespace DenseMutationKit
         Check(constrained.Prepare({current, 3, 4, {{12, 0, 0}}}) == Status::Capacity);
         Check(constrained.Prepare({current, 3, 4, {{14, 0, 2}}}) == Status::Invalid);
         Check(constrained.Model()->StructureRevision == current);
+        Report("Invalid tiles, uninitialized placements and binding limits rejected.");
         const auto before = constrained.Finalize();
 
         dense::DenseMutationEngine engine(fixture.Fabric, 1, fixture.Config);
         if (engine.UseGPU())
+        {
             Mutate(engine, {{12, 0, 0}});
+            Report("CPU writer exclusion scenario: not applicable to GPU execution.");
+        }
         else
         {
             Check(engine.Prepare({current, 3, 4, {{12, 0, 0}}}) == Status::Prepared);
@@ -484,12 +518,15 @@ namespace DenseMutationKit
             finish.count_down();
             writer.join();
             Check(blocked == Status::Busy && unchanged == current);
+            Report("Publication blocked by active CPU writer; revision unchanged: ", unchanged);
             Advance(engine);
         }
         const auto after = engine.Finalize();
         Check(after.StructureRevision == current + 1 && after.Regions.size() == before.Regions.size());
         for (size_t i = 0; i < after.Regions.size(); ++i)
             Check(after.Regions[i].Bytes == before.Regions[i].Bytes);
+        Report("Revision: ", current, " -> ", after.StructureRevision, "; all ", after.Regions.size(),
+            " provisioned regions unchanged byte-for-byte.");
     }
 
     void RunSharedReservation()
@@ -544,6 +581,7 @@ namespace DenseMutationKit
 
         dense::DenseMutationEngine first_engine(fabric, 1, std::move(first));
         Reject([&] { dense::DenseMutationEngine conflicting(fabric, 2, second); });
+        Report("Conflicting APC reservation rejected for model 2.");
         sn::ModelRuntime runtime(fabric.get());
         Check(runtime.DenseStructureRevision(2) == models[1].StructureRevision);
         auto unclaimed = fabric->PinNumericRegion<float>(1, W, 0, blocks[1].APCs[0].Generation);
@@ -556,12 +594,14 @@ namespace DenseMutationKit
             dense::DenseMutationEngine second_engine(fabric, 2, std::move(independent));
             fabric->ShutDownFabric();
             Check(fabric->IsFabricActive() && first_engine.Model() && second_engine.Model());
+            Report("Independent models coexist; Fabric shutdown blocked by active leases.");
             (void)second_engine.Finalize();
         }
         Check(runtime.InspectDenseModel(1).StructureRevision == models[0].StructureRevision);
         (void)first_engine.Finalize();
         dense::DenseMutationEngine second_engine(fabric, 2, std::move(second));
         Check(second_engine.Model()->Assignments.front().front().Slot == 1);
+        Report("Released reservation reused; model 2 APC slot: ", second_engine.Model()->Assignments.front().front().Slot);
     }
 
     void RunNumericalHandoff()
@@ -580,6 +620,7 @@ namespace DenseMutationKit
         } scratch;
         Fixture fixture(scratch.Path / "numerical.bin");
         Check(fixture.Fabric->IsDiskPaged() && fixture.Fabric->FlushNumericalBacking());
+        Report("Disk-backed numerical fixture initialized and flushed.");
         const auto inspect = [&] { return sn::ModelRuntime(fixture.Fabric.get()).DenseStructureRevision(1); };
         const auto installed = inspect();
         {
@@ -593,6 +634,8 @@ namespace DenseMutationKit
             auto host = fixture.Fabric->PinNumericRegion<float>(2, W, 0,
                 fixture.APCs[2].GetAPCCache()->CurrentGeneration_);
             Check(host.RawSpan() && (*host.RawSpan())[0] == 60);
+            Report("Host value: ", (*host.RawSpan())[0], "; parameter epoch: ", image.ParameterEpoch,
+                "; pending mutation not published.");
         }
         {
             dense::DenseMutationEngine engine(fixture.Fabric, 1, fixture.Config);
@@ -608,12 +651,14 @@ namespace DenseMutationKit
                     });
                 });
                 Reject<std::runtime_error>([&] { (void)engine.Finalize(); });
+                Report("Injected CPU write failure rejected during finalization.");
             }
         }
         Reject<std::runtime_error>(inspect);
         Check(!fixture.Fabric->FlushNumericalBacking());
         fixture.Fabric->ShutDownFabric();
         Check(!fixture.Fabric->IsFabricActive());
+        Report("Unsafe inspection/flush rejected after session loss; shutdown completed.");
     }
 
 #if defined(SN_ACPP_ENABLED)
@@ -624,7 +669,11 @@ namespace DenseMutationKit
         auto devices = sycl::device::get_devices(sycl::info::device_type::gpu);
         const auto gpu = std::ranges::find_if(devices,
             [](const auto& device) { return device.has(sycl::aspect::usm_device_allocations); });
-        if (gpu == devices.end()) return 77;
+        if (gpu == devices.end())
+        {
+            Report("No GPU with device USM allocation support found.");
+            return 77;
+        }
 
         auto runtime = std::make_shared<RuntimeAcpp>(*gpu);
         ResidentDeviceRegion<uint32_t> result(runtime);
@@ -674,30 +723,87 @@ namespace DenseMutationKit
             Check(false);
         }
         Check(actual == std::array{11u, 22u, 33u});
+        Report("Descriptor values: ", actual[0], ", ", actual[1], ", ", actual[2], " (expected 11, 22, 33)");
         return 0;
     }
 #endif
 
 
-int RunAll([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
-{
-    try
+    int RunAll(int argc, char** argv)
     {
+        using Clock = std::chrono::steady_clock;
+        std::cout << "\n========== SuperNova DenseMutation tests ==========" << std::endl;
 #if defined(SN_ACPP_ENABLED)
-        if (argc == 2 && std::string_view(argv[1]) == "--gpu-banks") return RunDeviceBanks();
+        std::cout << "Build: AdaptiveCpp enabled (backend selected per session)" << std::endl;
+#else
+        std::cout << "Build: CPU-only (AdaptiveCpp disabled)" << std::endl;
 #endif
-        Run();
-        RunBias();
-        RunLimits();
-        RunNumericalHandoff();
-        RunSharedReservation();
+        if (argc == 2 && std::string_view(argv[1]) == "--gpu-banks")
+        {
+            std::cout << "[ RUN  ] RunDeviceBanks - GPU descriptor banks" << std::endl;
+#if defined(SN_ACPP_ENABLED)
+            try
+            {
+                const int result = RunDeviceBanks();
+                std::cout << (result == 0 ? "[ PASS ]" : result == 77 ? "[ SKIP ]" : "[ FAIL ]")
+                    << " RunDeviceBanks (exit " << result << ")" << std::endl;
+                return result;
+            }
+            catch (const std::exception& error)
+            {
+                std::cout << "[ FAIL ] RunDeviceBanks: " << error.what() << std::endl;
+                return 1;
+            }
+#else
+            std::cout << "[ SKIP ] RunDeviceBanks - AdaptiveCpp is not enabled (exit 77)" << std::endl;
+            return 77;
+#endif
+        }
+
+        struct TestCase
+        {
+            const char* Name;
+            const char* Description;
+            void (*Work)();
+        };
+        const std::array tests{
+            TestCase{"Run", "Mutation lifecycle and checkpoint restoration", Run},
+            TestCase{"RunBias", "Bias growth and 64-bit revisions", RunBias},
+            TestCase{"RunLimits", "Capacity, writer exclusion and no-copy publication", RunLimits},
+            TestCase{"RunNumericalHandoff", "Disk-backed numerical state and failure handling", RunNumericalHandoff},
+            TestCase{"RunSharedReservation", "Shared Fabric and exclusive APC reservations", RunSharedReservation}
+        };
+        const auto suite_start = Clock::now();
+        size_t passed = 0;
+        for (size_t i = 0; i < tests.size(); ++i)
+        {
+            const auto& test = tests[i];
+            std::cout << "\n[ RUN  ] " << i + 1 << '/' << tests.size() << ' '
+                << test.Name << " - " << test.Description << std::endl;
+            const auto start = Clock::now();
+            try
+            {
+                test.Work();
+                ++passed;
+                const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                std::cout << "[ PASS ] " << test.Name << " (" << elapsed << " ms)" << std::endl;
+            }
+            catch (const std::exception& error)
+            {
+                // Preserve the original fail-fast behavior.
+                std::cout << "[ FAIL ] " << test.Name << ": " << error.what() << std::endl;
+                std::cout << "Summary: " << passed << " passed, 1 failed, "
+                    << tests.size() - i - 1 << " not run." << std::endl;
+                return 1;
+            }
+        }
+        const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - suite_start).count();
+        std::cout << "\n========== DenseMutation summary ==========" << std::endl;
+        std::cout << "Tests: " << passed << '/' << tests.size() << " passed, 0 failed" << std::endl;
+        std::cout << "Elapsed: " << elapsed << " ms" << std::endl;
+        std::cout << "Dedicated GPU descriptor-bank test: not requested (--gpu-banks)" << std::endl;
+        std::cout << "DENSE MUTATION OVERALL: PASS" << std::endl;
+        return 0;
     }
-    catch (const std::exception& error)
-    {
-        std::cerr << error.what() << '\n';
-        return 1;
-    }
-}
 
 }
-

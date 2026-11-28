@@ -5400,6 +5400,9 @@ inline bool DeviceViewAndProtocolStorage() noexcept
 {
     constexpr std::uint32_t batch = 4u;
     constexpr std::uint32_t slot_count = 3u;
+    // Five aligned regions, including four queue records and two buffers,
+    // need 80 cells for the larger of the two schema rows below.
+    constexpr std::uint32_t slot_cells = 10u * SD::REGION_ALIGNMENT_CELLS;
     constexpr std::uint16_t active_mask =
         ADS::RegionBit(MacroColumnOfAPC::BOTTOM_UP_SLOT) |
         ADS::RegionBit(MacroColumnOfAPC::STATE_SLOT) |
@@ -5413,7 +5416,7 @@ inline bool DeviceViewAndProtocolStorage() noexcept
     InspectableFabric fabric{};
     const SD::FabricRegionConfig config{active_mask, 0u, batch};
     if (!fabric.InitializeFabric(
-        slot_count, MINIMUM_APC_CELL_COUNT, config, 2u
+        slot_count, slot_cells, config, 2u
     ))
     {
         std::cout << "    detail: valid mixed-region Fabric initialization was rejected\n";
@@ -5571,11 +5574,11 @@ inline bool DeviceViewAndProtocolStorage() noexcept
             record.CellOffset % SD::REGION_ALIGNMENT_CELLS == 0u &&
             SD::FreshProtocolState(record) &&
             SD::ValidateStortedRegionSchema(
-                record, MINIMUM_APC_CELL_COUNT, batch
+                record, slot_cells, batch
             );
         expected_offset = record.CellOffset + record.CellCount;
     }
-    row_ok = row_ok && expected_offset <= MINIMUM_APC_CELL_COUNT;
+    row_ok = row_ok && expected_offset <= slot_cells;
     const bool row_stride_and_isolation_ok =
         second_row.size() == active_count &&
         reinterpret_cast<std::uintptr_t>(second_row.data()) -
